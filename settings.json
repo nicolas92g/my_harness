@@ -1,0 +1,20 @@
+{
+	"default_provider": "ollama",
+	"default_model": "qwen2.5:3b",
+	"providers": {
+		"ollama": {
+			"base_url": "http://localhost:11434/v1",
+			"models": [
+				"qwen2.5:3b"
+			]
+		},
+		"openrouter": {
+			"base_url": "https://openrouter.ai/api/v1",
+			"api_key_env": "OPENROUTER_API_KEY",
+			"models": [
+				"openrouter/free",
+				"upstage/solar-mini-4-5"
+			]
+		}
+	}
+}
