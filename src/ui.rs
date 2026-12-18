@@ -218,6 +218,19 @@ pub fn tool_result_preview(output: &str) {
     println!("{DIM}└ {more}{chars} characters ≈ {} tokens{RESET}", chars.div_ceil(4));
 }
 
+/// The task list after a todo_write call, in full.
+pub fn todo_list(list: &str) {
+    for line in list.lines() {
+        let line = match line.split_at_checked(3) {
+            Some(("[x]", rest)) => format!("{DIM}✔{rest}{RESET}"),
+            Some(("[>]", rest)) => format!("{BOLD}▶{rest}{RESET}"),
+            Some(("[ ]", rest)) => format!("○{rest}"),
+            _ => format!("{DIM}{line}{RESET}"),
+        };
+        println!("  {line}");
+    }
+}
+
 pub fn interrupted() {
     println!("{YELLOW}[reply interrupted]{RESET}");
 }

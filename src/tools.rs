@@ -14,6 +14,7 @@ mod list;
 pub mod bash;
 mod edit;
 mod read;
+mod todo;
 mod web_search;
 mod write;
 
@@ -32,6 +33,8 @@ use bash::Bash;
 use edit::Edit;
 use files::ReadTracker;
 use read::Read;
+pub use todo::{NAME as TODO_WRITE, TodoList};
+use todo::TodoWrite;
 use web_search::WebSearch;
 use write::Write;
 
@@ -61,6 +64,8 @@ pub struct ToolRegistry {
     tools: Vec<Box<dyn Tool>>,
     /// Which files the model has read (shared with read, write and edit).
     reads: ReadTracker,
+    /// The model's task list (shared with todo_write).
+    todos: TodoList,
 }
 
 impl ToolRegistry {
@@ -72,6 +77,7 @@ impl ToolRegistry {
             .build()?;
 
         let reads = ReadTracker::default();
+        let todos = TodoList::default();
         Ok(Self {
             tools: vec![
                 Box::new(WebSearch::new(http.clone(), jina_api_key.clone())),
@@ -83,8 +89,10 @@ impl ToolRegistry {
                 Box::new(Write::new(workspace.clone(), reads.clone())),
                 Box::new(Edit::new(workspace.clone(), reads.clone())),
                 Box::new(Bash::new(workspace)),
+                Box::new(TodoWrite::new(todos.clone())),
             ],
             reads,
+            todos,
         })
     }
 
@@ -92,6 +100,10 @@ impl ToolRegistry {
     /// being modified.
     pub fn forget_reads(&self) {
         self.reads.clear();
+    }
+
+    pub fn todos(&self) -> &TodoList {
+        &self.todos
     }
 
     /// The tools in the format the API expects, for the request's `tools` field:
@@ -163,7 +175,7 @@ mod tests {
     fn definitions_have_the_api_format() {
         let tools = ToolRegistry::new(None, std::env::temp_dir()).unwrap();
         let defs = tools.definitions();
-        assert_eq!(defs.len(), 9);
+        assert_eq!(defs.len(), 10);
         assert_eq!(defs[0]["type"], "function");
         assert_eq!(defs[0]["function"]["name"], "web_search");
         assert_eq!(defs[0]["function"]["parameters"]["required"][0], "query");

@@ -25,7 +25,7 @@ use crate::session::{self, SavedSession};
 use crate::settings::{ModelChoice, Settings};
 use crate::llm::{LlmClient, Message, StreamEvent, StreamResult, ToolCall};
 use crate::status::{Phase, SummaryState};
-use crate::tools::ToolRegistry;
+use crate::tools::{self, ToolRegistry};
 use crate::ui::{self, StatusBar};
 
 /// During a reply, the bar is redrawn regularly (the timer keeps moving).
@@ -376,7 +376,9 @@ impl Agent {
     async fn run_tool_calls(&mut self, calls: &[ToolCall]) -> bool {
         for call in calls {
             let name = &call.function.name;
-            ui::tool_call(name, &call.function.arguments);
+            let is_todo = name == tools::TODO_WRITE;
+            // The list is shown in full once updated: its JSON arguments would only be noise.
+            ui::tool_call(name, if is_todo { "" } else { &call.function.arguments });
             self.status.update(|s| s.begin_tool(name));
 
             let output = tokio::select! {
@@ -386,7 +388,11 @@ impl Agent {
 
             match output {
                 Some(output) => {
-                    ui::tool_result_preview(&output);
+                    if is_todo && !output.starts_with("Error") {
+                        ui::todo_list(&output);
+                    } else {
+                        ui::tool_result_preview(&output);
+                    }
                     self.conversation.push(Message::tool(&call.id, output));
                 }
                 None => {
@@ -417,6 +423,7 @@ impl Agent {
     /// After /clear or /resume: what was known about the previous context is wrong.
     fn forget_context(&mut self) {
         self.tools.forget_reads();
+        self.tools.todos().restore(self.conversation.messages());
         self.background = None;
         self.background_failures = 0;
         self.measured = None;
@@ -595,7 +602,12 @@ impl Agent {
             }
         };
 
-        self.conversation.apply_checkpoint(&summary.text, keep_from);
+        // The todo_write calls are summarized away: the current list goes with the summary.
+        let text = match self.tools.todos().section() {
+            Some(todos) => format!("{}\n\n{todos}", summary.text),
+            None => summary.text,
+        };
+        self.conversation.apply_checkpoint(&text, keep_from);
         self.background_failures = 0;
         // The file contents read so far are gone from the context: read them again
         // before editing.
