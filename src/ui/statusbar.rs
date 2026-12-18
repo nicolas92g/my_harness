@@ -1,19 +1,9 @@
-//! Barre de statut fixée en bas du terminal.
+//! Status bar pinned to the bottom of the terminal.
 //!
-//! Principe : la séquence ANSI `ESC[1;Nr` (DECSTBM) limite le défilement aux
-//! lignes 1 à N. Tout ce qu'on écrit normalement (prompt, réponses) défile dans
-//! cette zone, et les lignes en dessous restent fixes : on y dessine la barre en
-//! déplaçant le curseur, puis on le remet où il était.
-//!
-//!   ┌──────────────────────────┐
-//!   │ vous › ...               │  lignes 1..N : zone qui défile
-//!   │ ia   › ...               │
-//!   ├──────────────────────────┤
-//!   │ ◉ écriture │ ctx ...     │  lignes N+1..fin : barre fixe
-//!   └──────────────────────────┘
-//!
-//! `StatusBar` est clonable : l'agent et les tâches en arrière-plan (infos du
-//! fournisseur, redimensionnement) partagent le même état via `Arc<Mutex<_>>`.
+//! How it works: the ANSI sequence `ESC[1;Nr` (DECSTBM) limits scrolling to
+//! lines 1 to N. Everything written normally (prompt, replies) scrolls in that
+//! region, and the lines below stay fixed: the bar is drawn there by moving the
+//! cursor, which is then put back where it was.
 
 use std::io::{IsTerminal, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -22,10 +12,10 @@ use std::time::{Duration, Instant};
 use super::status_view::{self, HEIGHT};
 use crate::status::Status;
 
-/// Pendant le streaming, on ne redessine pas plus de 10 fois par seconde.
+/// While streaming, redraw at most 10 times per second.
 const MIN_REDRAW_INTERVAL: Duration = Duration::from_millis(100);
 
-// Séquences ANSI utilisées ici
+// ANSI sequences used here
 const SAVE_CURSOR: &str = "\x1b7";
 const RESTORE_CURSOR: &str = "\x1b8";
 const RESET_SCROLL_REGION: &str = "\x1b[r";
@@ -39,15 +29,15 @@ pub struct StatusBar {
 
 struct Inner {
     status: Status,
-    /// Faux si la sortie n'est pas un terminal (ex: redirigée vers un fichier).
+    /// False if the output is not a terminal (e.g. redirected to a file).
     enabled: bool,
     width: u16,
     height: u16,
     last_draw: Option<Instant>,
 }
 
-/// Remet le terminal dans son état normal quand il est droppé (fin du programme,
-/// erreur ou panic) : sinon la zone de défilement resterait réduite.
+/// Restores the terminal to its normal state when dropped (end of program,
+/// error or panic): otherwise the scroll region would stay shrunk.
 pub struct TerminalGuard {
     bar: StatusBar,
 }
@@ -70,8 +60,8 @@ impl StatusBar {
 
         if enabled {
             let mut inner = bar.lock();
-            // On fait d'abord de la place en bas (si le curseur y est, la barre
-            // recouvrirait du texte), puis on réserve les lignes du bas.
+            // First make room at the bottom (if the cursor is there, the bar would
+            // cover text), then reserve the bottom lines.
             let mut out = "\n".repeat(HEIGHT as usize);
             out.push_str(&format!("\x1b[{HEIGHT}A"));
             out.push_str(&set_scroll_region(height));
@@ -84,15 +74,15 @@ impl StatusBar {
         (bar.clone(), TerminalGuard { bar })
     }
 
-    /// Modifie l'état et redessine la barre.
+    /// Changes the state and redraws the bar.
     pub fn update(&self, change: impl FnOnce(&mut Status)) {
         let mut inner = self.lock();
         change(&mut inner.status);
         inner.redraw();
     }
 
-    /// Comme `update`, mais ne redessine que si le dernier dessin est assez ancien.
-    /// Pour les mises à jour très fréquentes (chaque token reçu).
+    /// Like `update`, but only redraws if the last draw is old enough.
+    /// For very frequent updates (every token received).
     pub fn update_throttled(&self, change: impl FnOnce(&mut Status)) {
         let mut inner = self.lock();
         change(&mut inner.status);
@@ -101,18 +91,18 @@ impl StatusBar {
         }
     }
 
-    /// Lit l'état sans le modifier ni redessiner.
+    /// Reads the state without changing it or redrawing.
     pub fn read<R>(&self, read: impl FnOnce(&Status) -> R) -> R {
         read(&self.lock().status)
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        // Si un thread a paniqué en tenant le verrou, l'état reste utilisable.
+        // If a thread panicked while holding the lock, the state stays usable.
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Quand la fenêtre change de taille, le terminal envoie le signal SIGWINCH :
-    /// on recalcule la zone de défilement et on redessine.
+    /// When the window is resized, the terminal sends the SIGWINCH signal:
+    /// recompute the scroll region and redraw.
     fn listen_for_resize(&self) {
         use tokio::signal::unix::{SignalKind, signal};
 
@@ -157,7 +147,7 @@ impl Inner {
 
         out.push_str(SAVE_CURSOR);
         for (i, line) in lines.iter().enumerate() {
-            // ESC[ligne;colonneH : déplace le curseur
+            // ESC[row;columnH: moves the cursor
             out.push_str(&format!("\x1b[{};1H{CLEAR_LINE}{line}", top + i as u16));
         }
         out.push_str(RESTORE_CURSOR);
@@ -178,8 +168,8 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Réserve les `HEIGHT` dernières lignes. DECSTBM ramène le curseur en haut
-/// de l'écran : on le sauvegarde avant et on le restaure après.
+/// Reserves the last `HEIGHT` lines. DECSTBM moves the cursor to the top of the
+/// screen: save it before and restore it after.
 fn set_scroll_region(height: u16) -> String {
     format!("{SAVE_CURSOR}\x1b[1;{}r{RESTORE_CURSOR}", height - HEIGHT)
 }
@@ -188,8 +178,8 @@ fn terminal_size() -> Option<(u16, u16)> {
     terminal_size::terminal_size().map(|(w, h)| (w.0, h.0))
 }
 
-/// Une seule écriture par dessin : les séquences ne peuvent pas être coupées
-/// par un `print!` venant d'ailleurs.
+/// A single write per draw: the sequences cannot be split by a `print!`
+/// coming from elsewhere.
 fn write_out(s: &str) {
     let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(s.as_bytes());

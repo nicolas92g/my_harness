@@ -1,13 +1,13 @@
-//! `web_search` : recherche via Jina Search (`https://s.jina.ai/?q=...`).
+//! `web_search`: search through Jina Search (`https://s.jina.ai/?q=...`).
 //!
-//! Nécessite une clé gratuite (`JINA_API_KEY`, la même que pour `fetch_url`).
+//! Needs a free key (`JINA_API_KEY`, the same one as for `fetch_url`).
 //!
-//! Économie de tokens : avec `X-Respond-With: no-content`, Jina ne renvoie que
-//! titre, url, description et date de chaque résultat, sans le contenu des
-//! pages. Le LLM choisit ensuite quelle page lire avec `fetch_url`.
+//! Saving tokens: with `X-Respond-With: no-content`, Jina only returns the
+//! title, URL, description and date of each result, without the page contents.
+//! The LLM then picks which page to read with `fetch_url`.
 //!
-//! Historique : DuckDuckGo Lite puis Bing (HTML) ont été essayés, mais l'un
-//! était injoignable et l'autre dégradait les résultats des requêtes automatiques.
+//! History: DuckDuckGo Lite then Bing (HTML) were tried, but one was
+//! unreachable and the other degraded results for automated requests.
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
@@ -18,7 +18,7 @@ use super::{Tool, ToolFuture, truncate_chars};
 const SEARCH_URL: &str = "https://s.jina.ai/";
 const DEFAULT_RESULTS: usize = 5;
 const MAX_RESULTS: usize = 10;
-/// Un extrait plus long coûte des tokens sans aider beaucoup à choisir la page.
+/// A longer snippet costs tokens without helping much to pick the page.
 const MAX_SNIPPET_CHARS: usize = 200;
 
 pub struct WebSearch {
@@ -38,7 +38,7 @@ struct Args {
     max_results: Option<usize>,
 }
 
-/// Réponse JSON de Jina Search : `{"code": 200, "data": [{title, url, description, date}, ...]}`
+/// Jina Search JSON response: `{"code": 200, "data": [{title, url, description, date}, ...]}`
 #[derive(Deserialize)]
 struct Response {
     #[serde(default)]
@@ -62,8 +62,8 @@ impl Tool for WebSearch {
     }
 
     fn description(&self) -> &'static str {
-        "Recherche sur le web. Renvoie le titre, l'URL et un court extrait des meilleurs \
-         résultats. Pour lire une page en entier, utilise ensuite fetch_url."
+        "Search the web. Returns the title, URL and a short snippet of the top results. \
+         To read a full page, call fetch_url afterwards."
     }
 
     fn parameters(&self) -> Value {
@@ -72,11 +72,11 @@ impl Tool for WebSearch {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "La recherche, en quelques mots-clés"
+                    "description": "The search query, in a few keywords."
                 },
                 "max_results": {
                     "type": "integer",
-                    "description": "Nombre de résultats, de 1 à 10 (5 par défaut)"
+                    "description": "Number of results, from 1 to 10. Defaults to 5."
                 }
             },
             "required": ["query"]
@@ -85,10 +85,10 @@ impl Tool for WebSearch {
 
     fn run(&self, args: Value) -> ToolFuture<'_> {
         Box::pin(async move {
-            let args: Args = serde_json::from_value(args).context("arguments invalides")?;
+            let args: Args = serde_json::from_value(args).context("invalid arguments")?;
             let max = args.max_results.unwrap_or(DEFAULT_RESULTS).clamp(1, MAX_RESULTS);
             let Some(key) = &self.api_key else {
-                bail!("recherche indisponible : JINA_API_KEY manque dans le .env");
+                bail!("search unavailable: JINA_API_KEY is missing from .env");
             };
 
             let response = self
@@ -100,20 +100,20 @@ impl Tool for WebSearch {
                 .header("X-Respond-With", "no-content")
                 .send()
                 .await
-                .context("Jina Search injoignable")?;
+                .context("Jina Search is unreachable")?;
 
             let status = response.status();
             let body = response.text().await?;
             if !status.is_success() {
-                bail!("recherche impossible (HTTP {status}) : {}", truncate_chars(&body, 300));
+                bail!("search failed (HTTP {status}): {}", truncate_chars(&body, 300));
             }
 
             let results = serde_json::from_str::<Response>(&body)
-                .context("réponse de Jina Search illisible")?
+                .context("unreadable response from Jina Search")?
                 .data
                 .unwrap_or_default();
             if results.is_empty() {
-                return Ok(format!("Aucun résultat pour « {} ».", args.query));
+                return Ok(format!("No results for \"{}\".", args.query));
             }
 
             Ok(format_results(&results[..results.len().min(max)]))
@@ -121,9 +121,9 @@ impl Tool for WebSearch {
     }
 }
 
-/// Format compact, pensé pour économiser les tokens :
-///   1. Titre (date) — https://url
-///      Extrait…
+/// Compact format, designed to save tokens:
+///   1. Title (date) — https://url
+///      Snippet…
 fn format_results(results: &[SearchResult]) -> String {
     results
         .iter()
@@ -162,7 +162,7 @@ mod tests {
 
     #[test]
     fn long_snippets_are_truncated() {
-        let long = "mot ".repeat(100);
+        let long = "word ".repeat(100);
         let results = [SearchResult {
             title: "T".into(),
             url: "u".into(),

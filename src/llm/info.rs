@@ -1,7 +1,7 @@
-//! Infos complémentaires, hors du flux de réponse : limites des modèles,
-//! crédits du compte, modèle chargé en mémoire...
+//! Extra info, outside the reply stream: model limits, account credits,
+//! model loaded in memory...
 //!
-//! Ces routes ne sont pas standard : chaque fournisseur a les siennes.
+//! These routes are not standard: each provider has its own.
 
 use std::collections::HashMap;
 
@@ -9,55 +9,71 @@ use serde::Deserialize;
 
 use super::client::LlmClient;
 
-/// Ce qu'OpenRouter dit d'un modèle.
+/// What OpenRouter says about a model.
 #[derive(Debug, Clone, Default)]
 pub struct ModelInfo {
     pub context_length: Option<u64>,
     pub reasoning: ReasoningSupport,
+    /// `None` when the price is unknown or variable (e.g. `openrouter/auto`).
+    pub pricing: Option<Pricing>,
 }
 
-/// Le modèle accepte-t-il un réglage de réflexion, et lesquels ?
+/// Price in dollars per token (OpenRouter publishes it as strings, e.g. "0.0000003").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pricing {
+    pub prompt: f64,
+    pub completion: f64,
+}
+
+impl Pricing {
+    pub fn is_free(&self) -> bool {
+        self.prompt == 0.0 && self.completion == 0.0
+    }
+}
+
+/// Does the model accept a reasoning setting, and which ones?
 #[derive(Debug, Clone, Default)]
 pub struct ReasoningSupport {
     pub supported: bool,
-    /// Vrai si la réflexion ne peut pas être désactivée.
+    /// True if reasoning cannot be disabled.
     pub mandatory: bool,
-    /// Niveaux annoncés par le fournisseur (vide = non précisé).
+    /// Levels announced by the provider (empty = not specified).
     pub efforts: Vec<String>,
     pub default_effort: Option<String>,
 }
 
-/// État du compte OpenRouter (route `/key`).
+/// OpenRouter account state (`/key` route).
 #[derive(Debug, Clone)]
 pub struct OpenRouterAccount {
-    /// Plafond de dépense de la clé, en dollars (None = pas de plafond).
+    /// Spending limit of the key, in dollars (None = no limit).
     pub limit: Option<f64>,
     pub limit_remaining: Option<f64>,
-    /// Dépenses (en dollars) au total et aujourd'hui.
+    /// Spending (in dollars), total and today.
     pub usage: Option<f64>,
     pub usage_daily: Option<f64>,
-    /// Requêtes gratuites (modèles `:free`) du jour.
+    /// Free requests (`:free` models) today.
     pub free_requests_used: Option<u64>,
     pub free_requests_limit: Option<u64>,
 }
 
-/// Modèle chargé en mémoire par Ollama (route `/api/ps`).
+/// Model loaded in memory by Ollama (`/api/ps` route).
 #[derive(Debug, Clone)]
 pub struct OllamaLoadedModel {
-    /// Taille de contexte réellement allouée (`num_ctx`) : au-delà, Ollama tronque !
+    /// Context size actually allocated (`num_ctx`): past it, Ollama truncates!
     pub context_length: Option<u64>,
     pub parameter_size: Option<String>,
     pub quantization: Option<String>,
-    /// Mémoire totale et part en VRAM (GPU), en octets.
+    /// Total memory and the share in VRAM (GPU), in bytes.
     pub size: u64,
     pub size_vram: u64,
 }
 
 impl LlmClient {
-    /// Liste de tous les modèles OpenRouter, avec leurs limites et leur gestion de
-    /// la réflexion (`GET /models`). Exemple pour un modèle :
+    /// List of all OpenRouter models, with their limits and reasoning support
+    /// (`GET /models`). Example for one model:
     ///   "supported_parameters": ["reasoning", "tools", ...],
     ///   "reasoning": {"mandatory": true, "supported_efforts": ["low","medium","high"], "default_effort": "medium"}
+    ///   "pricing": {"prompt": "0.0000003", "completion": "0.0000012", ...}
     pub async fn openrouter_models(&self) -> anyhow::Result<HashMap<String, ModelInfo>> {
         #[derive(Deserialize)]
         struct Response {
@@ -70,6 +86,12 @@ impl LlmClient {
             #[serde(default)]
             supported_parameters: Vec<String>,
             reasoning: Option<Reasoning>,
+            pricing: Option<RawPricing>,
+        }
+        #[derive(Deserialize)]
+        struct RawPricing {
+            prompt: Option<String>,
+            completion: Option<String>,
         }
         #[derive(Deserialize)]
         struct Reasoning {
@@ -102,12 +124,17 @@ impl LlmClient {
                     efforts: m.reasoning.as_ref().map(|r| r.supported_efforts.clone()).unwrap_or_default(),
                     default_effort: m.reasoning.and_then(|r| r.default_effort),
                 };
-                (m.id, ModelInfo { context_length: m.context_length, reasoning })
+                // "-1" means the price depends on the model picked by the router.
+                let price = |p: &Option<String>| p.as_deref()?.parse::<f64>().ok().filter(|v| *v >= 0.0);
+                let pricing = m.pricing.and_then(|p| {
+                    Some(Pricing { prompt: price(&p.prompt)?, completion: price(&p.completion)? })
+                });
+                (m.id, ModelInfo { context_length: m.context_length, reasoning, pricing })
             })
             .collect())
     }
 
-    /// Capacités du modèle Ollama (`POST /api/show`), ex: ["completion", "tools", "thinking"].
+    /// Capabilities of the Ollama model (`POST /api/show`), e.g. ["completion", "tools", "thinking"].
     pub async fn ollama_capabilities(&self) -> anyhow::Result<Vec<String>> {
         #[derive(Deserialize)]
         struct Response {
@@ -128,7 +155,7 @@ impl LlmClient {
         Ok(response.capabilities)
     }
 
-    /// Crédits et quotas de la clé OpenRouter (`GET /key`).
+    /// Credits and quotas of the OpenRouter key (`GET /key`).
     pub async fn openrouter_account(&self) -> anyhow::Result<OpenRouterAccount> {
         #[derive(Deserialize)]
         struct Response {
@@ -167,8 +194,8 @@ impl LlmClient {
         })
     }
 
-    /// Le modèle courant s'il est chargé en mémoire par Ollama (`GET /api/ps`).
-    /// Cette route est hors de l'API OpenAI : elle est sur `http://host:11434/api/...`.
+    /// The current model if Ollama has it loaded in memory (`GET /api/ps`).
+    /// This route is outside the OpenAI API: it lives at `http://host:11434/api/...`.
     pub async fn ollama_loaded_model(&self) -> anyhow::Result<Option<OllamaLoadedModel>> {
         #[derive(Deserialize)]
         struct Response {
@@ -201,7 +228,7 @@ impl LlmClient {
         Ok(response
             .models
             .into_iter()
-            .find(|m| m.name == self.model)
+            .find(|m| same_ollama_model(&m.name, &self.model))
             .map(|m| OllamaLoadedModel {
                 context_length: m.context_length,
                 parameter_size: m.details.as_ref().and_then(|d| d.parameter_size.clone()),
@@ -209,5 +236,24 @@ impl LlmClient {
                 size: m.size,
                 size_vram: m.size_vram,
             }))
+    }
+}
+
+/// Ollama completes untagged names with `:latest`: `/api/ps` returns
+/// `my-model:latest` when we asked for `my-model`.
+fn same_ollama_model(loaded: &str, wanted: &str) -> bool {
+    loaded == wanted || loaded.strip_suffix(":latest") == Some(wanted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_ollama_model;
+
+    #[test]
+    fn matches_the_implicit_latest_tag() {
+        assert!(same_ollama_model("mon-modele:latest", "mon-modele"));
+        assert!(same_ollama_model("mon-modele:latest", "mon-modele:latest"));
+        assert!(same_ollama_model("qwen3.5:4b", "qwen3.5:4b"));
+        assert!(!same_ollama_model("qwen3.5:4b", "qwen3.5"));
     }
 }

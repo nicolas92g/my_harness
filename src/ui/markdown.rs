@@ -1,64 +1,64 @@
-//! Rendu Markdown -> terminal, en streaming.
+//! Markdown -> terminal rendering, while streaming.
 //!
-//! La difficulté : le texte arrive par petits morceaux, et un marqueur peut être
-//! coupé en deux (`*` dans un chunk, `*gras**` dans le suivant). On ne peut pas
-//! attendre la réponse complète sans perdre l'effet "stream".
+//! The difficulty: the text arrives in small pieces, and a marker can be split
+//! in two (`*` in one chunk, `*bold**` in the next). Waiting for the full reply
+//! would lose the "stream" effect.
 //!
-//! Solution : une machine à états qui lit caractère par caractère et ne retient
-//! que le strict minimum :
-//!   - en début de ligne, les quelques caractères qui décident du type de ligne
-//!     (`## `, `- `, `1. `, ``` ``` ```, `> `...) ;
-//!   - dans la ligne, un `*` ou `~` en attente, pour savoir s'il est simple ou double ;
-//!   - un lien `[texte](url)` en cours, affiché d'un coup une fois complet.
+//! Solution: a state machine that reads character by character and only holds
+//! back the bare minimum:
+//!   - at the start of a line, the few characters that decide the line type
+//!     (`## `, `- `, `1. `, ``` ``` ```, `> `...);
+//!   - inside the line, a pending `*` or `~`, to know if it is single or double;
+//!   - a `[text](url)` link in progress, printed at once when complete.
 //!
-//! Supporté : titres, **gras**, *italique*, ~~barré~~, `code`, blocs de code,
-//! listes, citations, séparateurs `---`, liens.
+//! Supported: headings, **bold**, *italic*, ~~strikethrough~~, `code`, code
+//! blocks, lists, quotes, `---` rules, links.
 //!
-//! Un titre, un bloc de code ou un séparateur en tout début de réponse commence
-//! sur sa propre ligne (la réponse est affichée juste après le préfixe `ia ›`).
+//! A heading, code block or rule at the very start of the reply begins on its
+//! own line (the reply is printed right after the `agent ›` prefix).
 
 use super::ansi::{BLUE, BOLD, CYAN, DIM, ITALIC, RESET, STRIKE, UNDERLINE, YELLOW};
 
 const CODE: &str = YELLOW;
 const RULE_WIDTH: usize = 40;
-/// Au-delà, un `[` sans `]` est considéré comme du texte normal (évite de bloquer l'affichage).
+/// Past this, a `[` without `]` is treated as plain text (avoids stalling the display).
 const MAX_LINK_TEXT: usize = 200;
 
-/// Lecture d'un lien `[texte](url)`, étape par étape.
+/// Reading a `[text](url)` link, step by step.
 #[derive(Default)]
 enum Link {
     #[default]
     None,
-    /// Après `[` : on lit le texte.
+    /// After `[`: reading the text.
     Text(String),
-    /// Après `]` : on attend `(`.
+    /// After `]`: waiting for `(`.
     AfterText(String),
-    /// Après `(` : on lit l'url.
+    /// After `(`: reading the URL.
     Url(String, String),
 }
 
 #[derive(Default)]
 pub struct MarkdownRenderer {
-    /// Vrai tant qu'aucun '\n' n'a été rencontré.
+    /// True as long as no '\n' has been seen.
     first_line: bool,
-    /// Vrai tant qu'on n'a pas encore décidé du type de la ligne courante.
+    /// True until the type of the current line has been decided.
     at_line_start: bool,
-    /// Début de ligne retenu en attendant de pouvoir décider.
+    /// Start of line held back until a decision can be made.
     line_prefix: String,
 
-    /// On est sur une ligne ``` (ouverture ou fermeture de bloc de code).
+    /// We are on a ``` line (opening or closing a code block).
     in_fence_line: bool,
-    /// Ce qui suit ``` (le langage, ex: "rust").
+    /// What follows ``` (the language, e.g. "rust").
     fence_info: String,
     in_code_block: bool,
 
-    /// Style appliqué à toute la ligne (titre, citation).
+    /// Style applied to the whole line (heading, quote).
     line_style: &'static str,
     bold: bool,
     italic: bool,
     strike: bool,
     code: bool,
-    /// Marqueur `*`, `**`, `~` ou `~~` vu mais pas encore interprété.
+    /// A `*`, `**`, `~` or `~~` marker seen but not interpreted yet.
     pending: String,
     link: Link,
 }
@@ -72,7 +72,7 @@ impl MarkdownRenderer {
         }
     }
 
-    /// Consomme un morceau de texte, renvoie ce qu'il faut afficher (avec codes ANSI).
+    /// Consumes a piece of text, returns what to print (with ANSI codes).
     pub fn push(&mut self, text: &str) -> String {
         let mut out = String::new();
         for c in text.chars() {
@@ -81,7 +81,7 @@ impl MarkdownRenderer {
         out
     }
 
-    /// Fin du flux : vide ce qui était retenu et remet le terminal dans son style normal.
+    /// End of the stream: flushes what was held back and resets the terminal style.
     pub fn finish(&mut self) -> String {
         let mut out = String::new();
         let link_open = !matches!(self.link, Link::None);
@@ -108,23 +108,23 @@ impl MarkdownRenderer {
             self.line_prefix.push(c);
             self.resolve_line_start(out);
         } else if self.in_code_block {
-            out.push(c); // dans un bloc de code : texte brut
+            out.push(c); // inside a code block: raw text
         } else {
             self.inline(c, out);
         }
     }
 
-    /// Essaie de déterminer le type de ligne à partir du début retenu.
-    /// Chaque `return` sans `end_prefix()` signifie : "pas encore assez d'info, on attend".
+    /// Tries to determine the line type from the held-back start.
+    /// Each `return` without `end_prefix()` means: "not enough info yet, wait".
     fn resolve_line_start(&mut self, out: &mut String) {
         let p = self.line_prefix.clone();
         let t = p.trim_start();
         let indent = &p[..p.len() - t.len()];
         let Some(first) = t.chars().next() else {
-            return; // que des espaces pour l'instant
+            return; // only spaces so far
         };
 
-        // Bloc de code ``` (ouverture ou fermeture)
+        // ``` code block (opening or closing)
         if t.len() < 3 && "```".starts_with(t) {
             return;
         }
@@ -139,7 +139,7 @@ impl MarkdownRenderer {
             return;
         }
 
-        // Titres : "# ", "## ", ...
+        // Headings: "# ", "## ", ...
         let hashes = t.chars().take_while(|&c| c == '#').count();
         if hashes == t.len() && hashes <= 6 {
             return;
@@ -152,7 +152,7 @@ impl MarkdownRenderer {
             return;
         }
 
-        // Listes à puces "- ", "* ", "+ " et séparateurs "---"
+        // Bullet lists "- ", "* ", "+ " and "---" rules
         if matches!(first, '-' | '*' | '+' | '_') {
             if t.len() == 1 {
                 return;
@@ -163,11 +163,11 @@ impl MarkdownRenderer {
                 return;
             }
             if first != '+' && t.chars().all(|c| c == first) {
-                return; // peut-être un séparateur "---" : on attend la fin de ligne
+                return; // maybe a "---" rule: wait for the end of the line
             }
         }
 
-        // Listes numérotées "1. "
+        // Numbered lists "1. "
         let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
         if digits > 0 {
             let rest = &t[digits..];
@@ -181,7 +181,7 @@ impl MarkdownRenderer {
             }
         }
 
-        // Citations "> "
+        // Quotes "> "
         if first == '>' {
             if t.len() == 1 {
                 return;
@@ -196,7 +196,7 @@ impl MarkdownRenderer {
             return;
         }
 
-        // Ligne de texte normale
+        // Plain text line
         self.end_prefix();
         for c in p.chars() {
             self.inline(c, out);
@@ -208,15 +208,15 @@ impl MarkdownRenderer {
         self.line_prefix.clear();
     }
 
-    /// Un élément de bloc en tout début de réponse passe à la ligne
-    /// (sinon il s'afficherait collé au préfixe `ia ›`).
+    /// A block element at the very start of the reply goes to a new line
+    /// (otherwise it would be stuck to the `agent ›` prefix).
     fn block_break(&self, out: &mut String) {
         if self.first_line {
             out.push('\n');
         }
     }
 
-    /// Mise en forme à l'intérieur d'une ligne : gras, italique, code, liens...
+    /// Formatting inside a line: bold, italic, code, links...
     fn inline(&mut self, c: char, out: &mut String) {
         if self.code {
             if c == '`' {
@@ -235,7 +235,7 @@ impl MarkdownRenderer {
 
         if let Some(marker) = self.pending.chars().next() {
             if c == marker && self.pending.len() == 1 {
-                self.pending.push(c); // "*" devient "**"
+                self.pending.push(c); // "*" becomes "**"
                 return;
             }
             self.resolve_pending(Some(c), out);
@@ -252,7 +252,7 @@ impl MarkdownRenderer {
         }
     }
 
-    /// Avance dans la lecture d'un lien `[texte](url)`.
+    /// Advances through a `[text](url)` link.
     fn link_char(&mut self, c: char, out: &mut String) {
         match std::mem::take(&mut self.link) {
             Link::None => unreachable!(),
@@ -270,7 +270,7 @@ impl MarkdownRenderer {
 
             Link::AfterText(text) if c == '(' => self.link = Link::Url(text, String::new()),
             Link::AfterText(text) => {
-                // "[1]" ou "[ ]" : pas un lien finalement
+                // "[1]" or "[ ]": not a link after all
                 out.push_str(&format!("[{text}]"));
                 self.inline(c, out);
             }
@@ -283,7 +283,7 @@ impl MarkdownRenderer {
                 }
             }
             Link::Url(text, url) if c.is_whitespace() => {
-                // Une url ne contient pas d'espace : pas un lien finalement
+                // A URL has no spaces: not a link after all
                 out.push_str(&format!("[{text}]({url}"));
                 self.inline(c, out);
             }
@@ -294,7 +294,7 @@ impl MarkdownRenderer {
         }
     }
 
-    /// Lien incomplet en fin de ligne : on l'affiche tel quel.
+    /// Incomplete link at the end of the line: printed as is.
     fn flush_link(&mut self, out: &mut String) {
         match std::mem::take(&mut self.link) {
             Link::None => {}
@@ -304,10 +304,10 @@ impl MarkdownRenderer {
         }
     }
 
-    /// Décide si le marqueur en attente ouvre/ferme un style ou est du texte normal.
+    /// Decides whether the pending marker opens/closes a style or is plain text.
     fn resolve_pending(&mut self, next: Option<char>, out: &mut String) {
         let marker = std::mem::take(&mut self.pending);
-        // Un marqueur suivi d'un espace n'ouvre rien : "2 * 3" reste tel quel.
+        // A marker followed by a space opens nothing: "2 * 3" stays as is.
         let next_is_space = next.is_none_or(|c| c.is_whitespace());
 
         let flag = match marker.as_str() {
@@ -315,7 +315,7 @@ impl MarkdownRenderer {
             "*" => &mut self.italic,
             "~~" => &mut self.strike,
             _ => {
-                out.push_str(&marker); // "~" seul : texte normal
+                out.push_str(&marker); // lone "~": plain text
                 return;
             }
         };
@@ -336,7 +336,7 @@ impl MarkdownRenderer {
         self.first_line = false;
     }
 
-    /// Termine la ligne courante (sans écrire le '\n').
+    /// Ends the current line (without writing the '\n').
     fn flush_line(&mut self, out: &mut String) {
         if self.in_fence_line {
             self.in_fence_line = false;
@@ -349,7 +349,7 @@ impl MarkdownRenderer {
             }
             self.in_code_block = !self.in_code_block;
         } else if self.at_line_start {
-            // Ligne jamais "décidée" : vide, "---", "#", "-"...
+            // Line never "decided": empty, "---", "#", "-"...
             let p = std::mem::take(&mut self.line_prefix);
             if self.in_code_block {
                 out.push_str(&format!("{DIM}│{RESET} {CODE}{p}"));
@@ -368,7 +368,7 @@ impl MarkdownRenderer {
             self.resolve_pending(None, out);
         }
 
-        // Les styles inline ne débordent jamais sur la ligne suivante.
+        // Inline styles never spill onto the next line.
         self.line_style = "";
         self.bold = false;
         self.italic = false;
@@ -376,7 +376,7 @@ impl MarkdownRenderer {
         self.code = false;
     }
 
-    /// Séquence ANSI correspondant à l'état courant (on repart toujours de RESET).
+    /// ANSI sequence for the current state (always starts from RESET).
     fn style(&self) -> String {
         let mut s = String::from(RESET);
         s.push_str(self.line_style);
@@ -398,9 +398,9 @@ impl MarkdownRenderer {
 
 fn header_style(level: usize) -> &'static str {
     match level {
-        1 => "\x1b[1m\x1b[4m\x1b[35m", // gras + souligné + magenta
-        2 => "\x1b[1m\x1b[36m",        // gras + cyan
-        _ => "\x1b[1m",                // gras
+        1 => "\x1b[1m\x1b[4m\x1b[35m", // bold + underline + magenta
+        2 => "\x1b[1m\x1b[36m",        // bold + cyan
+        _ => "\x1b[1m",                // bold
     }
 }
 
@@ -420,7 +420,7 @@ mod tests {
         out
     }
 
-    /// Retire les codes ANSI pour comparer le texte visible.
+    /// Strips the ANSI codes to compare the visible text.
     fn visible(s: &str) -> String {
         let mut out = String::new();
         let mut chars = s.chars();
@@ -440,22 +440,22 @@ mod tests {
 
     #[test]
     fn bold_and_italic() {
-        let out = render(&["du **gras** et de l'*italique*"]);
-        assert!(out.contains(&format!("{BOLD}gras")));
-        assert!(out.contains(&format!("{ITALIC}italique")));
-        assert_eq!(visible(&out), "du gras et de l'italique");
+        let out = render(&["some **bold** and *italic*"]);
+        assert!(out.contains(&format!("{BOLD}bold")));
+        assert!(out.contains(&format!("{ITALIC}italic")));
+        assert_eq!(visible(&out), "some bold and italic");
     }
 
     #[test]
     fn marker_split_across_chunks() {
-        let out = render(&["du *", "*gr", "as*", "* !"]);
-        assert!(out.contains(&format!("{BOLD}gr")));
-        assert_eq!(visible(&out), "du gras !");
+        let out = render(&["some *", "*bo", "ld*", "* !"]);
+        assert!(out.contains(&format!("{BOLD}bo")));
+        assert_eq!(visible(&out), "some bold !");
     }
 
     #[test]
     fn same_output_whatever_the_chunking() {
-        let text = "# Titre\n- **a** et *b* `c`\n1. un [lien](https://a.b)\n> cité\n---\n```rust\nlet x = 1;\n```\nfin [1]\n";
+        let text = "# Title\n- **a** and *b* `c`\n1. a [link](https://a.b)\n> quoted\n---\n```rust\nlet x = 1;\n```\nend [1]\n";
         let one_char_chunks: Vec<String> = text.chars().map(String::from).collect();
         let refs: Vec<&str> = one_char_chunks.iter().map(String::as_str).collect();
         assert_eq!(render(&[text]), render(&refs));
@@ -468,14 +468,14 @@ mod tests {
 
     #[test]
     fn snake_case_is_untouched() {
-        assert_eq!(visible(&render(&["mon_fichier_test.rs"])), "mon_fichier_test.rs");
+        assert_eq!(visible(&render(&["my_test_file.rs"])), "my_test_file.rs");
     }
 
     #[test]
     fn block_elements() {
-        let out = visible(&render(&["## Titre\n- item\n3. trois\n> cité\n---\n"]));
+        let out = visible(&render(&["## Title\n- item\n3. three\n> quoted\n---\n"]));
         let rule = "─".repeat(RULE_WIDTH);
-        assert_eq!(out, format!("\nTitre\n• item\n3. trois\n│ cité\n{rule}\n"));
+        assert_eq!(out, format!("\nTitle\n• item\n3. three\n│ quoted\n{rule}\n"));
     }
 
     #[test]
@@ -486,24 +486,24 @@ mod tests {
 
     #[test]
     fn leading_block_goes_to_new_line_only_at_start() {
-        assert_eq!(visible(&render(&["# Titre\n# Autre\n"])), "\nTitre\nAutre\n");
-        assert_eq!(visible(&render(&["Intro\n## Titre\n"])), "Intro\nTitre\n");
+        assert_eq!(visible(&render(&["# Title\n# Other\n"])), "\nTitle\nOther\n");
+        assert_eq!(visible(&render(&["Intro\n## Title\n"])), "Intro\nTitle\n");
     }
 
     #[test]
     fn links() {
-        let out = render(&["voir [la doc](https://doc.rs) ici"]);
-        assert!(out.contains(&format!("{UNDERLINE}{BLUE}la doc")));
-        assert_eq!(visible(&out), "voir la doc (https://doc.rs) ici");
+        let out = render(&["see [the docs](https://doc.rs) here"]);
+        assert!(out.contains(&format!("{UNDERLINE}{BLUE}the docs")));
+        assert_eq!(visible(&out), "see the docs (https://doc.rs) here");
 
-        // texte == url : on ne répète pas l'url
+        // text == url: the URL is not repeated
         assert_eq!(visible(&render(&["[https://a.b](https://a.b)"])), "https://a.b");
     }
 
     #[test]
     fn brackets_that_are_not_links() {
-        assert_eq!(visible(&render(&["note [1] et [a](b c"])), "note [1] et [a](b c");
-        assert_eq!(visible(&render(&["- [ ] tâche"])), "• [ ] tâche");
-        assert_eq!(visible(&render(&["[non fermé"])), "[non fermé");
+        assert_eq!(visible(&render(&["note [1] and [a](b c"])), "note [1] and [a](b c");
+        assert_eq!(visible(&render(&["- [ ] task"])), "• [ ] task");
+        assert_eq!(visible(&render(&["[unclosed"])), "[unclosed");
     }
 }

@@ -1,15 +1,15 @@
-//! `fetch_url` : lit une page web en Markdown via Jina Reader.
+//! `fetch_url`: reads a web page as Markdown through Jina Reader.
 //!
-//! Jina Reader s'utilise en préfixant l'url : `https://r.jina.ai/<url>`.
-//! Il télécharge la page, retire la navigation/pubs et renvoie du Markdown :
-//! aucun code de conversion HTML à écrire de notre côté.
+//! Jina Reader is used by prefixing the URL: `https://r.jina.ai/<url>`.
+//! It downloads the page, strips navigation/ads and returns Markdown: no HTML
+//! conversion code to write on our side.
 //!
-//! Économie de tokens :
-//!   - `X-Md-Link-Style: discarded` : garde le texte des liens, pas leurs urls
-//!     (−60 % sur une page Wikipedia, les urls coûtent très cher) ;
-//!   - `X-Retain-Images: none` : pas d'images ;
-//!   - la page est découpée en morceaux : le LLM lit le début, et demande la
-//!     suite (`offset`) seulement s'il en a besoin.
+//! Saving tokens:
+//!   - `X-Md-Link-Style: discarded`: keeps the link text, not the URLs
+//!     (−60% on a Wikipedia page, URLs are very expensive);
+//!   - `X-Retain-Images: none`: no images;
+//!   - the page is split into chunks: the LLM reads the beginning, and asks for
+//!     the rest (`offset`) only if it needs it.
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::{Tool, ToolFuture, truncate_chars};
 
 const READER_URL: &str = "https://r.jina.ai/";
-/// Taille d'un morceau : ~8000 caractères ≈ 2000 tokens.
+/// Chunk size: ~8000 characters ≈ 2000 tokens.
 const PAGE_CHARS: usize = 8_000;
 
 pub struct FetchUrl {
@@ -44,8 +44,8 @@ impl Tool for FetchUrl {
     }
 
     fn description(&self) -> &'static str {
-        "Lit une page web et renvoie son contenu en Markdown. Les pages longues sont \
-         découpées : la réponse indique alors l'offset à utiliser pour lire la suite."
+        "Read a web page and return its content as Markdown. Long pages are split into \
+         chunks: the response then gives the offset to use to read the next one."
     }
 
     fn parameters(&self) -> Value {
@@ -54,11 +54,11 @@ impl Tool for FetchUrl {
             "properties": {
                 "url": {
                     "type": "string",
-                    "description": "L'url complète de la page (http:// ou https://)"
+                    "description": "The full URL of the page (http:// or https://)."
                 },
                 "offset": {
                     "type": "integer",
-                    "description": "Position (en caractères) où reprendre la lecture, 0 par défaut"
+                    "description": "Character position to resume reading from. Defaults to 0."
                 }
             },
             "required": ["url"]
@@ -67,9 +67,9 @@ impl Tool for FetchUrl {
 
     fn run(&self, args: Value) -> ToolFuture<'_> {
         Box::pin(async move {
-            let args: Args = serde_json::from_value(args).context("arguments invalides")?;
+            let args: Args = serde_json::from_value(args).context("invalid arguments")?;
             if !args.url.starts_with("http://") && !args.url.starts_with("https://") {
-                bail!("l'url doit commencer par http:// ou https://");
+                bail!("the URL must start with http:// or https://");
             }
 
             let mut request = self
@@ -81,11 +81,11 @@ impl Tool for FetchUrl {
                 request = request.bearer_auth(key);
             }
 
-            let response = request.send().await.context("Jina Reader injoignable")?;
+            let response = request.send().await.context("Jina Reader is unreachable")?;
             let status = response.status();
             let body = response.text().await?;
             if !status.is_success() {
-                bail!("lecture impossible (HTTP {status}) : {}", truncate_chars(&body, 300));
+                bail!("cannot read the page (HTTP {status}): {}", truncate_chars(&body, 300));
             }
 
             let page = compact(&body);
@@ -94,13 +94,13 @@ impl Tool for FetchUrl {
     }
 }
 
-/// Jina renvoie un en-tête :
+/// Jina returns a header:
 ///   Title: ...
 ///   URL Source: ...
 ///   Published Time: ...
 ///   Markdown Content:
-///   <contenu>
-/// On garde le titre et le contenu (le LLM connaît déjà l'url qu'il a demandée).
+///   <content>
+/// We keep the title and the content (the LLM already knows the URL it asked for).
 fn compact(body: &str) -> String {
     let Some((header, content)) = body.split_once("Markdown Content:") else {
         return body.trim().to_string();
@@ -112,29 +112,29 @@ fn compact(body: &str) -> String {
     }
 }
 
-/// Renvoie le morceau `[offset, offset + size)` du texte, coupé de préférence
-/// à une fin de ligne, avec une note qui dit comment lire la suite.
+/// Returns the `[offset, offset + size)` slice of the text, cut at a line end when
+/// possible, with a note that says how to read the rest.
 fn paginate(text: &str, offset: usize, size: usize) -> String {
     let total = text.chars().count();
     if offset >= total {
-        return format!("[Fin de la page : elle fait {total} caractères.]");
+        return format!("[End of page: it is {total} characters long.]");
     }
 
     let mut chunk: String = text.chars().skip(offset).take(size).collect();
     let mut end = offset + chunk.chars().count();
 
     if end < total {
-        // Couper à la dernière fin de ligne, si elle n'est pas trop loin en arrière.
+        // Cut at the last line end, if it is not too far back.
         if let Some(newline) = chunk.rfind('\n').filter(|&i| i > chunk.len() / 2) {
             chunk.truncate(newline);
-            end = offset + chunk.chars().count() + 1; // +1 : on saute le '\n'
+            end = offset + chunk.chars().count() + 1; // +1: skip the '\n'
         }
         chunk.push_str(&format!(
-            "\n\n[… Page tronquée : caractères {offset}–{end} sur {total}. \
-             Pour la suite : fetch_url avec offset={end}]"
+            "\n\n[… Page truncated: characters {offset}–{end} of {total}. \
+             To read on: fetch_url with offset={end}]"
         ));
     } else if offset > 0 {
-        chunk.push_str(&format!("\n\n[Fin de la page : caractères {offset}–{end} sur {total}.]"));
+        chunk.push_str(&format!("\n\n[End of page: characters {offset}–{end} of {total}.]"));
     }
     chunk
 }
@@ -145,31 +145,31 @@ mod tests {
 
     #[test]
     fn compact_keeps_title_and_content() {
-        let body = "Title: Tokio\n\nURL Source: https://tokio.rs\n\nMarkdown Content:\nTokio est un runtime.";
-        assert_eq!(compact(body), "# Tokio\n\nTokio est un runtime.");
-        assert_eq!(compact("texte brut"), "texte brut");
+        let body = "Title: Tokio\n\nURL Source: https://tokio.rs\n\nMarkdown Content:\nTokio is a runtime.";
+        assert_eq!(compact(body), "# Tokio\n\nTokio is a runtime.");
+        assert_eq!(compact("plain text"), "plain text");
     }
 
     #[test]
     fn short_page_is_untouched() {
-        assert_eq!(paginate("court", 0, 100), "court");
+        assert_eq!(paginate("short", 0, 100), "short");
     }
 
     #[test]
     fn long_page_is_split_and_resumable() {
-        let text = "ligne un\nligne deux\nligne trois\nligne quatre";
+        let text = "line one\nline two\nline three\nline four";
         let first = paginate(text, 0, 25);
-        assert!(first.starts_with("ligne un\nligne deux\n"));
-        assert!(first.contains("offset=20"), "{first}");
+        assert!(first.starts_with("line one\nline two\n"));
+        assert!(first.contains("offset=18"), "{first}");
 
-        // Reprendre à l'offset donné ne perd ni ne répète rien
-        let second = paginate(text, 20, 100);
-        assert!(second.starts_with("ligne trois\nligne quatre"), "{second}");
-        assert!(second.contains("Fin de la page"));
+        // Resuming at the given offset neither loses nor repeats anything
+        let second = paginate(text, 18, 100);
+        assert!(second.starts_with("line three\nline four"), "{second}");
+        assert!(second.contains("End of page"));
     }
 
     #[test]
     fn offset_past_the_end() {
-        assert!(paginate("abc", 10, 5).starts_with("[Fin de la page"));
+        assert!(paginate("abc", 10, 5).starts_with("[End of page"));
     }
 }

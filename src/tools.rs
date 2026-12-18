@@ -1,65 +1,100 @@
-//! Les outils que l'agent peut appeler.
+//! The tools the agent can call.
 //!
-//! Un outil = un nom + une description + un JSON Schema de ses paramètres
-//! (c'est ce que lit le LLM pour décider de l'appeler), et une fonction `run`.
+//! A tool = a name + a description + a JSON Schema of its parameters
+//! (that is what the LLM reads to decide to call it), and a `run` function.
 //!
-//! Le LLM n'exécute rien : il demande "appelle web_search avec {query: ...}",
-//! c'est le harness qui exécute et lui renvoie le texte du résultat.
+//! The LLM runs nothing: it asks "call web_search with {query: ...}", and the
+//! harness runs it and sends back the text of the result.
 
 mod fetch_url;
+mod files;
+mod glob;
+mod grep;
+mod list;
+pub mod bash;
+mod edit;
+mod read;
 mod web_search;
+mod write;
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use fetch_url::FetchUrl;
+use glob::Glob;
+use grep::Grep;
+use list::List;
+use bash::Bash;
+use edit::Edit;
+use files::ReadTracker;
+use read::Read;
 use web_search::WebSearch;
+use write::Write;
 
-/// Au-delà, un outil réseau abandonne (sinon l'agent pourrait rester bloqué).
+/// Past this, a network tool gives up (otherwise the agent could hang).
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
-/// Certains sites (dont DuckDuckGo) refusent les clients qui ne ressemblent pas à un navigateur.
+/// Some sites (DuckDuckGo among them) reject clients that do not look like a browser.
 const BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
 
-/// Le future renvoyé par `Tool::run`.
+/// The future returned by `Tool::run`.
 ///
-/// Pourquoi pas un simple `async fn run` ? Une `async fn` dans un trait empêche
-/// de l'utiliser en `dyn Tool` (chaque implémentation renverrait un type de
-/// future différent). On "boxe" donc le future pour qu'il ait un type commun.
+/// Why not a plain `async fn run`? An `async fn` in a trait prevents using it as
+/// `dyn Tool` (each implementation would return a different future type). So the
+/// future is boxed to give it a common type.
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = anyhow::Result<String>> + Send + 'a>>;
 
 pub trait Tool: Send + Sync {
     fn name(&self) -> &'static str;
-    /// Lue par le LLM : c'est elle qui lui fait comprendre quand utiliser l'outil.
+    /// Read by the LLM: this is what tells it when to use the tool.
     fn description(&self) -> &'static str;
-    /// JSON Schema des arguments.
+    /// JSON Schema of the arguments.
     fn parameters(&self) -> Value;
     fn run(&self, args: Value) -> ToolFuture<'_>;
 }
 
 pub struct ToolRegistry {
     tools: Vec<Box<dyn Tool>>,
+    /// Which files the model has read (shared with read, write and edit).
+    reads: ReadTracker,
 }
 
 impl ToolRegistry {
-    pub fn new(jina_api_key: Option<String>) -> anyhow::Result<Self> {
+    /// `workspace`: the only directory the tools may modify.
+    pub fn new(jina_api_key: Option<String>, workspace: PathBuf) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
             .user_agent(BROWSER_USER_AGENT)
             .build()?;
 
+        let reads = ReadTracker::default();
         Ok(Self {
             tools: vec![
                 Box::new(WebSearch::new(http.clone(), jina_api_key.clone())),
                 Box::new(FetchUrl::new(http, jina_api_key)),
+                Box::new(Read::new(reads.clone())),
+                Box::new(List),
+                Box::new(Glob),
+                Box::new(Grep),
+                Box::new(Write::new(workspace.clone(), reads.clone())),
+                Box::new(Edit::new(workspace.clone(), reads.clone())),
+                Box::new(Bash::new(workspace)),
             ],
+            reads,
         })
     }
 
-    /// Les outils au format attendu par l'API, pour le champ `tools` de la requête :
+    /// New conversation (/clear, /resume): files must be read again before
+    /// being modified.
+    pub fn forget_reads(&self) {
+        self.reads.clear();
+    }
+
+    /// The tools in the format the API expects, for the request's `tools` field:
     /// `[{"type": "function", "function": {"name", "description", "parameters"}}]`
     pub fn definitions(&self) -> Vec<Value> {
         self.tools
@@ -77,26 +112,26 @@ impl ToolRegistry {
             .collect()
     }
 
-    /// Exécute un outil. `arguments` est la chaîne JSON telle que l'API la donne.
+    /// Runs a tool. `arguments` is the JSON string as the API gives it.
     ///
-    /// Ne renvoie jamais d'erreur Rust : une erreur devient un texte "Erreur : ...",
-    /// que le LLM lira et pourra corriger (autre url, autre recherche...).
+    /// Never returns a Rust error: an error becomes an "Error: ..." text that
+    /// the LLM reads and can act on (another URL, another search...).
     pub async fn call(&self, name: &str, arguments: &str) -> String {
         let Some(tool) = self.tools.iter().find(|t| t.name() == name) else {
-            return format!("Erreur : outil inconnu « {name} »");
+            return format!("Error: unknown tool \"{name}\"");
         };
         let args: Value = match serde_json::from_str(arguments) {
             Ok(args) => args,
-            Err(err) => return format!("Erreur : arguments JSON invalides ({err})"),
+            Err(err) => return format!("Error: invalid JSON arguments ({err})"),
         };
         match tool.run(args).await {
             Ok(output) => output,
-            Err(err) => format!("Erreur : {err:#}"),
+            Err(err) => format!("Error: {err:#}"),
         }
     }
 }
 
-/// Coupe un texte à `max` caractères (pas octets : on ne coupe pas un 'é' en deux).
+/// Cuts a text at `max` characters (not bytes: an 'é' is never split in two).
 pub(crate) fn truncate_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
@@ -113,22 +148,22 @@ mod tests {
     #[test]
     fn truncate() {
         assert_eq!(truncate_chars("héllo", 10), "héllo");
-        assert_eq!(truncate_chars("héllo monde", 6), "héllo…");
+        assert_eq!(truncate_chars("héllo world", 6), "héllo…");
     }
 
     #[tokio::test]
     async fn errors_are_returned_as_text() {
-        let tools = ToolRegistry::new(None).unwrap();
-        assert!(tools.call("inconnu", "{}").await.starts_with("Erreur : outil inconnu"));
-        assert!(tools.call("web_search", "pas du json").await.contains("JSON invalides"));
-        assert!(tools.call("fetch_url", r#"{"url": "ftp://x"}"#).await.starts_with("Erreur"));
+        let tools = ToolRegistry::new(None, std::env::temp_dir()).unwrap();
+        assert!(tools.call("unknown", "{}").await.starts_with("Error: unknown tool"));
+        assert!(tools.call("web_search", "not json").await.contains("invalid JSON"));
+        assert!(tools.call("fetch_url", r#"{"url": "ftp://x"}"#).await.starts_with("Error"));
     }
 
     #[test]
     fn definitions_have_the_api_format() {
-        let tools = ToolRegistry::new(None).unwrap();
+        let tools = ToolRegistry::new(None, std::env::temp_dir()).unwrap();
         let defs = tools.definitions();
-        assert_eq!(defs.len(), 2);
+        assert_eq!(defs.len(), 9);
         assert_eq!(defs[0]["type"], "function");
         assert_eq!(defs[0]["function"]["name"], "web_search");
         assert_eq!(defs[0]["function"]["parameters"]["required"][0], "query");

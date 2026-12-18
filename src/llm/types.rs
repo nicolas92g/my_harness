@@ -1,22 +1,22 @@
-//! Structures JSON échangées avec l'API `/chat/completions`.
+//! JSON structures exchanged with the `/chat/completions` API.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 // ---------- Messages ----------
 //
-// La conversation est une liste plate de messages. Une boucle d'agent donne :
+// The conversation is a flat list of messages. An agent loop gives:
 //
-//   user       "Quelle est la dernière version de Tokio ?"
-//   assistant  tool_calls: [web_search {...}]        <- demande une action
-//   tool       tool_call_id: "call_1", "1. ..."       <- résultat, relié par l'id
+//   user       "What is the latest version of Tokio?"
+//   assistant  tool_calls: [web_search {...}]        <- asks for an action
+//   tool       tool_call_id: "call_1", "1. ..."       <- result, linked by id
 //   assistant  tool_calls: [fetch_url {...}]
 //   tool       tool_call_id: "call_2", "# Releases..."
-//   assistant  "La dernière version est..."           <- réponse finale
+//   assistant  "The latest version is..."             <- final answer
 
-/// `#[serde(tag = "role")]` : le champ JSON "role" choisit la variante, et chaque
-/// variante n'a que les champs qui la concernent. Impossible, par exemple, de
-/// créer un message `tool` sans `tool_call_id`.
+/// `#[serde(tag = "role")]`: the JSON "role" field picks the variant, and each
+/// variant only has the fields that concern it. It is impossible, for example, to
+/// create a `tool` message without a `tool_call_id`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "lowercase")]
 pub enum Message {
@@ -27,8 +27,17 @@ pub enum Message {
         content: String,
     },
     Assistant {
-        /// Absent (null) quand le modèle ne fait qu'appeler des outils.
+        /// Absent (null) when the model only calls tools.
         content: Option<String>,
+        /// The model's reasoning, sent back during the tool loop so it can pick up
+        /// its train of thought. Removed on the next user message
+        /// (see `Conversation::push`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning: Option<String>,
+        /// Same thing in OpenRouter's structured format (may contain signed or
+        /// encrypted blocks, to send back as is). Takes precedence over `reasoning`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reasoning_details: Vec<Value>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_calls: Vec<ToolCall>,
     },
@@ -38,11 +47,11 @@ pub enum Message {
     },
 }
 
-/// Une demande d'appel d'outil faite par le modèle.
+/// A tool call request made by the model.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolCall {
     pub id: String,
-    /// Toujours "function" (le seul type d'outil de l'API).
+    /// Always "function" (the only tool type in the API).
     #[serde(rename = "type")]
     pub kind: String,
     pub function: FunctionCall,
@@ -51,7 +60,7 @@ pub struct ToolCall {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct FunctionCall {
     pub name: String,
-    /// Les arguments sont une *chaîne* contenant du JSON, pas un objet.
+    /// The arguments are a *string* containing JSON, not an object.
     pub arguments: String,
 }
 
@@ -65,7 +74,25 @@ impl Message {
     }
 
     pub fn assistant(content: Option<String>, tool_calls: Vec<ToolCall>) -> Self {
-        Self::Assistant { content, tool_calls }
+        Self::Assistant { content, reasoning: None, reasoning_details: vec![], tool_calls }
+    }
+
+    /// Attaches reasoning to an assistant message (no effect on the others).
+    /// If OpenRouter provided `reasoning_details`, the plain text is redundant.
+    pub fn with_reasoning(mut self, text: String, details: Vec<Value>) -> Self {
+        if let Self::Assistant { reasoning, reasoning_details, .. } = &mut self {
+            *reasoning = (details.is_empty() && !text.is_empty()).then_some(text);
+            *reasoning_details = details;
+        }
+        self
+    }
+
+    /// Removes the reasoning (assistant message of a finished turn).
+    pub fn strip_reasoning(&mut self) {
+        if let Self::Assistant { reasoning, reasoning_details, .. } = self {
+            *reasoning = None;
+            reasoning_details.clear();
+        }
     }
 
     pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
@@ -73,20 +100,20 @@ impl Message {
     }
 }
 
-// ---------- Requête ----------
+// ---------- Request ----------
 
-/// Utilise des références : pas besoin de cloner l'historique à chaque appel.
+/// Uses references: no need to clone the history on every call.
 #[derive(Serialize)]
 pub struct ChatRequest<'a> {
     pub model: &'a str,
     pub messages: &'a [Message],
-    /// Les outils disponibles (voir `ToolRegistry::definitions`). Omis si vide.
+    /// The available tools (see `ToolRegistry::definitions`). Omitted if empty.
     #[serde(skip_serializing_if = "is_empty")]
     pub tools: &'a [Value],
-    /// Degré de réflexion, format OpenRouter : `{"effort": "high"}`.
+    /// Reasoning effort, OpenRouter format: `{"effort": "high"}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<Value>,
-    /// Degré de réflexion, format OpenAI (Ollama, autres) : `"high"`.
+    /// Reasoning effort, OpenAI format (Ollama, others): `"high"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<&'a str>,
     pub stream: bool,
@@ -99,49 +126,53 @@ fn is_empty(tools: &&[Value]) -> bool {
 
 #[derive(Serialize)]
 pub struct StreamOptions {
-    /// Demande au serveur d'envoyer un dernier chunk contenant `usage` (les tokens consommés).
+    /// Asks the server to send a final chunk containing `usage` (the tokens consumed).
     pub include_usage: bool,
 }
 
-// ---------- Réponse en streaming ----------
-// Chaque ligne `data: {...}` du flux SSE contient un "chunk" comme :
-// {"model":"...","choices":[{"delta":{"content":"Bon"}}]}
-// Le dernier chunk contient en plus `usage` (et souvent `choices: []`).
+// ---------- Streaming response ----------
+// Each `data: {...}` line of the SSE stream holds a "chunk" like:
+// {"model":"...","choices":[{"delta":{"content":"Hel"}}]}
+// The last chunk also holds `usage` (and often `choices: []`).
 //
-// Tous les champs sont optionnels : chaque fournisseur envoie un sous-ensemble différent.
+// Every field is optional: each provider sends a different subset.
 
 #[derive(Deserialize)]
 pub struct StreamChunk {
-    /// Modèle réellement utilisé (avec `openrouter/free`, c'est OpenRouter qui choisit).
+    /// Model actually used (with `openrouter/free`, OpenRouter picks it).
     pub model: Option<String>,
-    /// Fournisseur réel derrière OpenRouter (ex: "Nvidia").
+    /// Actual provider behind OpenRouter (e.g. "Nvidia").
     pub provider: Option<String>,
     #[serde(default)]
     pub choices: Vec<StreamChoice>,
     pub usage: Option<Usage>,
+    /// Error that happened after the reply started (the HTTP status was already 200).
+    pub error: Option<Value>,
 }
 
 #[derive(Deserialize)]
 pub struct StreamChoice {
     #[serde(default)]
     pub delta: Delta,
-    /// "stop" (fini normalement), "length" (limite de tokens atteinte), "tool_calls"...
+    /// "stop" (finished normally), "length" (token limit reached), "tool_calls"...
     pub finish_reason: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
 pub struct Delta {
     pub content: Option<String>,
-    /// Réflexion des modèles "thinking" (OpenRouter, Ollama).
+    /// Reasoning of "thinking" models (OpenRouter, Ollama).
     pub reasoning: Option<String>,
-    /// Même chose, nom utilisé par d'autres fournisseurs (DeepSeek, vLLM...).
+    /// Same thing, name used by other providers (DeepSeek, vLLM...).
     pub reasoning_content: Option<String>,
-    /// Morceaux d'appels d'outils, à recoller (voir `stream.rs`).
+    /// Structured reasoning (OpenRouter), in fragments to merge by `index`.
+    pub reasoning_details: Option<Vec<Value>>,
+    /// Tool call fragments, to merge (see `stream.rs`).
     pub tool_calls: Option<Vec<ToolCallDelta>>,
 }
 
-/// Un morceau d'appel d'outil. Le premier porte `id` et `name`, les suivants
-/// ajoutent des bouts de `arguments`. `index` dit à quel appel il appartient.
+/// A fragment of a tool call. The first one carries `id` and `name`, the next ones
+/// add pieces of `arguments`. `index` says which call it belongs to.
 #[derive(Deserialize)]
 pub struct ToolCallDelta {
     pub index: Option<usize>,
@@ -155,12 +186,12 @@ pub struct FunctionDelta {
     pub arguments: Option<String>,
 }
 
-/// Consommation de tokens, envoyée dans le dernier chunk.
+/// Token usage, sent in the last chunk.
 #[derive(Deserialize, Debug, Clone, Default)]
 pub struct Usage {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
-    /// Coût en dollars (OpenRouter uniquement).
+    /// Cost in dollars (OpenRouter only).
     pub cost: Option<f64>,
     pub prompt_tokens_details: Option<PromptTokensDetails>,
     pub completion_tokens_details: Option<CompletionTokensDetails>,
@@ -168,15 +199,15 @@ pub struct Usage {
 
 #[derive(Deserialize, Debug, Clone, Default)]
 pub struct PromptTokensDetails {
-    /// Tokens du prompt relus depuis le cache (moins chers, plus rapides).
+    /// Prompt tokens read from the cache (cheaper, faster).
     pub cached_tokens: Option<u64>,
-    /// Tokens écrits dans le cache pour les prochains appels.
+    /// Tokens written to the cache for the next calls.
     pub cache_write_tokens: Option<u64>,
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
 pub struct CompletionTokensDetails {
-    /// Tokens de réflexion (inclus dans `completion_tokens`).
+    /// Reasoning tokens (included in `completion_tokens`).
     pub reasoning_tokens: Option<u64>,
 }
 
@@ -198,7 +229,7 @@ impl Usage {
     }
 }
 
-/// Tout ce qu'on a appris sur une réponse, en plus de son texte.
+/// Everything learned about a reply, besides its text.
 #[derive(Debug, Clone, Default)]
 pub struct ResponseMeta {
     pub model: Option<String>,
@@ -220,21 +251,21 @@ mod tests {
             function: FunctionCall { name: "web_search".into(), arguments: r#"{"query":"x"}"#.into() },
         };
         let messages = [
-            Message::user("salut"),
+            Message::user("hi"),
             Message::assistant(None, vec![call]),
-            Message::tool("call_1", "résultat"),
-            Message::assistant(Some("fini".into()), vec![]),
+            Message::tool("call_1", "result"),
+            Message::assistant(Some("done".into()), vec![]),
         ];
         assert_eq!(
             serde_json::to_value(messages).unwrap(),
             json!([
-                { "role": "user", "content": "salut" },
+                { "role": "user", "content": "hi" },
                 { "role": "assistant", "content": null, "tool_calls": [
                     { "id": "call_1", "type": "function",
                       "function": { "name": "web_search", "arguments": "{\"query\":\"x\"}" } }
                 ]},
-                { "role": "tool", "tool_call_id": "call_1", "content": "résultat" },
-                { "role": "assistant", "content": "fini" }
+                { "role": "tool", "tool_call_id": "call_1", "content": "result" },
+                { "role": "assistant", "content": "done" }
             ])
         );
     }

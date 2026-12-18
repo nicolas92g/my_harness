@@ -1,17 +1,17 @@
-//! Décodage du flux SSE (Server-Sent Events) renvoyé quand `stream: true`.
+//! Decoding of the SSE (Server-Sent Events) stream returned when `stream: true`.
 //!
-//! Le serveur envoie des lignes de texte, au fil de l'eau :
+//! The server sends lines of text, as they come:
 //!
-//!   data: {"choices":[{"delta":{"content":"Bon"}}]}
-//!   data: {"choices":[{"delta":{"content":"jour"}}]}
+//!   data: {"choices":[{"delta":{"content":"Hel"}}]}
+//!   data: {"choices":[{"delta":{"content":"lo"}}]}
 //!   data: {"choices":[],"usage":{"prompt_tokens":12,...}}
 //!   data: [DONE]
 //!
-//! Attention : un paquet réseau peut contenir plusieurs lignes, ou couper une
-//! ligne en deux. On accumule donc les octets dans un buffer et on ne traite
-//! que les lignes complètes (terminées par '\n').
+//! Careful: a network packet can hold several lines, or cut a line in two. So
+//! bytes are accumulated in a buffer and only complete lines (ending with '\n')
+//! are processed.
 //!
-//! Les appels d'outils arrivent eux aussi en morceaux, à recoller par `index` :
+//! Tool calls also arrive in fragments, to merge by `index`:
 //!
 //!   {"tool_calls":[{"index":0,"id":"call_1","function":{"name":"web_search","arguments":""}}]}
 //!   {"tool_calls":[{"index":0,"function":{"arguments":"{\"que"}}]}
@@ -20,26 +20,31 @@
 use std::collections::VecDeque;
 
 use anyhow::Context;
+use serde_json::Value;
 
 use super::types::{FunctionCall, ResponseMeta, StreamChunk, ToolCall, ToolCallDelta};
 
-/// Un morceau de réponse.
+/// A piece of the reply.
 pub enum StreamEvent {
-    /// Réflexion du modèle (pas destinée à l'utilisateur, ni gardée dans le contexte).
+    /// The model's reasoning (not meant for the user).
     Reasoning(String),
-    /// Texte de la réponse.
+    /// Text of the reply.
     Content(String),
-    /// Le modèle commence à écrire un appel d'outil.
+    /// The model starts writing a tool call.
     ToolCallStarted,
 }
 
-/// Tout ce que le flux a produit, en plus du texte.
+/// Everything the stream produced, besides the text.
 pub struct StreamResult {
     pub tool_calls: Vec<ToolCall>,
     pub meta: ResponseMeta,
+    /// All the reasoning (sent back to the model during the tool loop).
+    pub reasoning: String,
+    /// OpenRouter's structured reasoning, merged.
+    pub reasoning_details: Vec<Value>,
 }
 
-/// Le flux HTTP + son décodeur.
+/// The HTTP stream + its decoder.
 pub struct ChatStream {
     response: reqwest::Response,
     parser: SseParser,
@@ -50,10 +55,10 @@ impl ChatStream {
         Self { response, parser: SseParser::default() }
     }
 
-    /// Renvoie le prochain événement, ou `None` quand la réponse est terminée.
+    /// Returns the next event, or `None` when the reply is finished.
     ///
-    /// Si ce future est abandonné (ex: Ctrl+C), et que le `ChatStream` est droppé,
-    /// la connexion HTTP est fermée et le serveur arrête de générer.
+    /// If this future is abandoned (e.g. Ctrl+C) and the `ChatStream` is dropped,
+    /// the HTTP connection is closed and the server stops generating.
     pub async fn next_event(&mut self) -> anyhow::Result<Option<StreamEvent>> {
         loop {
             if let Some(event) = self.parser.pending.pop_front() {
@@ -63,31 +68,33 @@ impl ChatStream {
                 return Ok(None);
             }
 
-            match self.response.chunk().await.context("flux interrompu")? {
+            match self.response.chunk().await.context("stream interrupted")? {
                 Some(bytes) => self.parser.feed(&bytes)?,
-                None => self.parser.done = true, // le serveur a fermé la connexion
+                None => self.parser.done = true, // the server closed the connection
             }
         }
     }
 
-    /// À appeler une fois le flux terminé : appels d'outils, modèle, tokens...
+    /// To call once the stream is finished: tool calls, model, tokens...
     pub fn finish(self) -> StreamResult {
         self.parser.finish()
     }
 }
 
-/// Décodeur pur, sans réseau : on lui donne des octets, il produit des événements.
-/// (Séparé de `ChatStream` pour pouvoir le tester sans serveur.)
+/// Pure decoder, no network: feed it bytes, it produces events.
+/// (Separate from `ChatStream` so it can be tested without a server.)
 #[derive(Default)]
 struct SseParser {
-    /// Octets reçus mais pas encore traités (ligne incomplète).
+    /// Bytes received but not processed yet (incomplete line).
     buffer: Vec<u8>,
-    /// Événements décodés, prêts à être rendus.
+    /// Decoded events, ready to be returned.
     pending: VecDeque<StreamEvent>,
-    /// Appels d'outils en cours de reconstruction (position = `index`).
+    /// Tool calls being rebuilt (position = `index`).
     tool_calls: Vec<ToolCall>,
-    /// Métadonnées collectées au fil des chunks (modèle, usage...).
+    /// Metadata collected across chunks (model, usage...).
     meta: ResponseMeta,
+    reasoning: String,
+    reasoning_details: Vec<Value>,
     done: bool,
 }
 
@@ -103,19 +110,24 @@ impl SseParser {
     }
 
     fn finish(mut self) -> StreamResult {
-        // Certains fournisseurs n'envoient pas d'id : on en invente un, l'API en
-        // a besoin pour relier le résultat (message `tool`) à l'appel.
+        // Some providers send no id: make one up, the API needs it to link the
+        // result (`tool` message) to the call.
         for (i, call) in self.tool_calls.iter_mut().enumerate() {
             if call.id.is_empty() {
                 call.id = format!("call_{i}");
             }
         }
         self.tool_calls.retain(|call| !call.function.name.is_empty());
-        StreamResult { tool_calls: self.tool_calls, meta: self.meta }
+        StreamResult {
+            tool_calls: self.tool_calls,
+            meta: self.meta,
+            reasoning: self.reasoning,
+            reasoning_details: self.reasoning_details,
+        }
     }
 
     fn process_line(&mut self, line: &str) -> anyhow::Result<()> {
-        // On ignore les lignes vides et les commentaires SSE (": OPENROUTER PROCESSING"...)
+        // Ignore empty lines and SSE comments (": OPENROUTER PROCESSING"...)
         let Some(data) = line.strip_prefix("data:") else {
             return Ok(());
         };
@@ -127,7 +139,11 @@ impl SseParser {
         }
 
         let chunk: StreamChunk = serde_json::from_str(data)
-            .with_context(|| format!("chunk JSON invalide : {data}"))?;
+            .with_context(|| format!("invalid JSON chunk: {data}"))?;
+
+        if let Some(error) = chunk.error {
+            anyhow::bail!("server error during the reply: {error}");
+        }
 
         if chunk.model.is_some() {
             self.meta.model = chunk.model;
@@ -142,7 +158,11 @@ impl SseParser {
         for choice in chunk.choices {
             let delta = choice.delta;
             if let Some(text) = delta.reasoning.or(delta.reasoning_content).filter(|t| !t.is_empty()) {
+                self.reasoning.push_str(&text);
                 self.pending.push_back(StreamEvent::Reasoning(text));
+            }
+            for detail in delta.reasoning_details.unwrap_or_default() {
+                self.merge_reasoning_detail(detail);
             }
             if let Some(text) = delta.content.filter(|t| !t.is_empty()) {
                 self.pending.push_back(StreamEvent::Content(text));
@@ -157,18 +177,44 @@ impl SseParser {
         Ok(())
     }
 
-    /// Ajoute un morceau d'appel d'outil à l'appel auquel il appartient.
+    /// Merges a `reasoning_details` fragment. A block arrives in several fragments
+    /// with the same `index`: texts are concatenated, and the other fields are
+    /// kept (e.g. `signature`, which only arrives at the end).
+    fn merge_reasoning_detail(&mut self, detail: Value) {
+        let Value::Object(fragment) = detail else { return };
+        let same_block = self.reasoning_details.last().is_some_and(|last| {
+            last.get("index") == fragment.get("index") && last.get("type") == fragment.get("type")
+        });
+        if !same_block {
+            self.reasoning_details.push(Value::Object(fragment));
+            return;
+        }
+        let Some(Value::Object(block)) = self.reasoning_details.last_mut() else { return };
+        for (key, value) in fragment {
+            match (block.get_mut(&key), value) {
+                (Some(Value::String(existing)), Value::String(more)) if is_text_field(&key) => {
+                    existing.push_str(&more)
+                }
+                (_, Value::Null) => {}
+                (_, value) => {
+                    block.insert(key, value);
+                }
+            }
+        }
+    }
+
+    /// Adds a tool call fragment to the call it belongs to.
     fn merge_tool_call(&mut self, fragment: ToolCallDelta) {
         let id = fragment.id.filter(|id| !id.is_empty());
 
-        // Normalement, `index` désigne l'appel. Sans index : un id nouveau = nouvel
-        // appel, sinon c'est la suite du dernier.
+        // Normally, `index` identifies the call. Without an index: a new id = a new
+        // call, otherwise it continues the last one.
         let mut index = fragment.index.unwrap_or(match id {
             Some(_) => self.tool_calls.len(),
             None => self.tool_calls.len().saturating_sub(1),
         });
-        // Certains serveurs envoient plusieurs appels complets avec le même index :
-        // un id différent de celui déjà connu signale alors un nouvel appel.
+        // Some servers send several complete calls with the same index: an id that
+        // differs from the known one then signals a new call.
         if let (Some(id), Some(existing)) = (&id, self.tool_calls.get(index))
             && !existing.id.is_empty()
             && existing.id != *id
@@ -200,6 +246,11 @@ impl SseParser {
             }
         }
     }
+}
+
+/// Fields of `reasoning_details` that arrive in fragments.
+fn is_text_field(key: &str) -> bool {
+    matches!(key, "text" | "summary" | "data")
 }
 
 #[cfg(test)]
@@ -241,7 +292,7 @@ mod tests {
 
     #[test]
     fn complete_calls_with_same_index() {
-        // Variante rencontrée chez certains serveurs : appels complets, même index.
+        // Variant seen with some servers: complete calls, same index.
         let result = parse(&[
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"web_search","arguments":"{}"}}]}}]}"#,
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"y","function":{"name":"fetch_url","arguments":"{}"}}]}}]}"#,
@@ -254,11 +305,32 @@ mod tests {
     }
 
     #[test]
+    fn reassembles_reasoning_details() {
+        let result = parse(&[
+            r#"{"choices":[{"delta":{"reasoning":"I ","reasoning_details":[{"type":"reasoning.text","text":"I ","index":0,"signature":null}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning":"search","reasoning_details":[{"type":"reasoning.text","text":"search","index":0}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"","index":0,"signature":"sig"}]}}]}"#,
+        ]);
+        assert_eq!(result.reasoning, "I search");
+        assert_eq!(
+            result.reasoning_details,
+            [serde_json::json!({"type":"reasoning.text","text":"I search","index":0,"signature":"sig"})]
+        );
+    }
+
+    #[test]
     fn line_split_across_network_packets() {
         let mut parser = SseParser::default();
-        parser.feed(br#"data: {"choices":[{"delta":{"content":"Bon"#).unwrap();
+        parser.feed(br#"data: {"choices":[{"delta":{"content":"Hel"#).unwrap();
         assert!(parser.pending.is_empty());
-        parser.feed(b"jour\"}}]}\n").unwrap();
-        assert!(matches!(parser.pending.pop_front(), Some(StreamEvent::Content(t)) if t == "Bonjour"));
+        parser.feed(b"lo\"}}]}\n").unwrap();
+        assert!(matches!(parser.pending.pop_front(), Some(StreamEvent::Content(t)) if t == "Hello"));
+    }
+
+    #[test]
+    fn error_in_the_middle_of_the_stream_is_reported() {
+        let mut parser = SseParser::default();
+        let result = parser.feed(b"data: {\"error\":{\"message\":\"oops\"}}\n");
+        assert!(result.unwrap_err().to_string().contains("oops"));
     }
 }

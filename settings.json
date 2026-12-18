@@ -1,11 +1,20 @@
 {
-	"default_provider": "ollama",
-	"default_model": "qwen2.5:3b",
+	"default_provider": "openrouter",
+	"default_model": "upstage/solar-mini-4-5",
+	"workspace": "agent-sandbox",
+	"compaction": {
+		"auto": true,
+		"background": true,
+		"keep_tokens": 8000,
+		"reserve": "90%"
+	},
 	"providers": {
 		"ollama": {
 			"base_url": "http://localhost:11434/v1",
 			"models": [
-				"qwen2.5:3b"
+				"qwen3.5:2b-q4_K_M",
+				"qwen3.5:4b",
+				"qwen3.5:9b"
 			]
 		},
 		"openrouter": {
@@ -13,7 +22,11 @@
 			"api_key_env": "OPENROUTER_API_KEY",
 			"models": [
 				"openrouter/free",
-				"upstage/solar-mini-4-5"
+				"nvidia/nemotron-3.5-super-vl:free",
+				"nvidia/nemotron-3.5-lightning:free",
+				"upstage/solar-mini-4-5",
+				"deepseek/deepseek-v4.1-flash-1214",
+				"mistralai/mistral-5-flash"
 			]
 		}
 	}

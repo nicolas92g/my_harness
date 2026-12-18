@@ -1,25 +1,25 @@
-//! Le degré de réflexion ("effort") des modèles qui réfléchissent avant de répondre.
+//! Reasoning effort of models that think before answering.
 //!
-//! Plus l'effort est élevé, plus le modèle réfléchit (tokens de réflexion) :
-//! meilleures réponses sur les problèmes difficiles, mais plus lent et plus cher.
+//! The higher the effort, the more the model thinks (reasoning tokens): better
+//! answers on hard problems, but slower and more expensive.
 //!
-//! Les niveaux possibles dépendent du modèle. OpenRouter les publie dans `/models`
-//! (`supported_efforts`) pour certains modèles ; pour les autres, on propose les
-//! niveaux standards `low` / `medium` / `high`, sans garantie.
+//! The available levels depend on the model. OpenRouter publishes them in
+//! `/models` (`supported_efforts`) for some models; for the others, we offer the
+//! standard `low` / `medium` / `high` levels, with no guarantee.
 
 use crate::llm::ModelInfo;
 
-/// Tous les niveaux connus, du plus faible au plus fort (sert à les trier).
+/// All known levels, from weakest to strongest (used to sort them).
 const ORDER: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const STANDARD: [&str; 3] = ["low", "medium", "high"];
 
 #[derive(Debug, PartialEq)]
 pub enum Levels {
-    /// Niveaux annoncés par le fournisseur pour ce modèle.
+    /// Levels announced by the provider for this model.
     Announced(Vec<String>),
-    /// Le modèle gère la réflexion, mais le fournisseur ne précise pas les niveaux.
+    /// The model supports reasoning, but the provider does not list the levels.
     Standard(Vec<String>),
-    /// Le modèle ne réfléchit pas : aucun réglage possible.
+    /// The model does not reason: nothing to set.
     Unsupported,
 }
 
@@ -27,16 +27,16 @@ pub enum Levels {
 pub struct EffortOptions {
     pub levels: Levels,
     pub default: Option<String>,
-    /// Précision à afficher (ex: modèle tiré au hasard par `openrouter/free`).
+    /// Extra note to display (e.g. model picked at random by `openrouter/free`).
     pub note: Option<String>,
 }
 
 impl EffortOptions {
-    /// D'après la fiche OpenRouter du modèle (`None` = modèle absent de la liste).
+    /// From the model's OpenRouter entry (`None` = model missing from the list).
     pub fn from_openrouter(info: Option<&ModelInfo>, model: &str) -> Self {
         let note = (model == "openrouter/free").then(|| {
-            "openrouter/free tire un modèle au hasard : le niveau est transmis, \
-             mais seulement appliqué si le modèle tiré gère la réflexion"
+            "openrouter/free picks a model at random: the level is sent, \
+             but only applied if the picked model supports reasoning"
                 .to_string()
         });
 
@@ -44,7 +44,7 @@ impl EffortOptions {
             return Self {
                 levels: Levels::Standard(standard_levels(true)),
                 default: None,
-                note: Some(format!("{model} est absent de la liste des modèles OpenRouter")),
+                note: Some(format!("{model} is missing from the OpenRouter model list")),
             };
         };
         let reasoning = &info.reasoning;
@@ -59,7 +59,7 @@ impl EffortOptions {
         Self { levels, default: reasoning.default_effort.clone(), note }
     }
 
-    /// D'après les capacités Ollama du modèle (`["completion", "tools", "thinking"]`).
+    /// From the model's Ollama capabilities (`["completion", "tools", "thinking"]`).
     pub fn from_ollama(capabilities: &[String]) -> Self {
         let thinks = capabilities.iter().any(|c| c == "thinking");
         Self {
@@ -69,25 +69,25 @@ impl EffortOptions {
         }
     }
 
-    /// Fournisseur inconnu : on ne peut rien vérifier.
+    /// Unknown provider: nothing can be checked.
     pub fn unknown() -> Self {
         Self {
             levels: Levels::Standard(standard_levels(false)),
             default: None,
-            note: Some("fournisseur inconnu : impossible de vérifier ce que le modèle accepte".into()),
+            note: Some("unknown provider: cannot check what the model accepts".into()),
         }
     }
 
-    /// Vérifie qu'un niveau est utilisable avec ce modèle.
+    /// Checks that a level can be used with this model.
     pub fn validate(&self, level: &str) -> Result<(), String> {
         match &self.levels {
-            Levels::Unsupported => Err("ce modèle ne gère pas de réglage de réflexion".into()),
+            Levels::Unsupported => Err("this model does not support a reasoning setting".into()),
             Levels::Announced(levels) if !levels.iter().any(|l| l == level) => Err(format!(
-                "niveau « {level} » non proposé par ce modèle (disponibles : {})",
+                "level \"{level}\" is not offered by this model (available: {})",
                 levels.join(", ")
             )),
             Levels::Standard(_) if !ORDER.contains(&level) => Err(format!(
-                "niveau « {level} » inconnu (niveaux possibles : {})",
+                "unknown level \"{level}\" (possible levels: {})",
                 ORDER.join(", ")
             )),
             _ => Ok(()),
@@ -95,7 +95,7 @@ impl EffortOptions {
     }
 }
 
-/// `none` (désactiver la réflexion) n'est proposé que si le modèle le permet.
+/// `none` (disable reasoning) is only offered if the model allows it.
 fn standard_levels(can_disable: bool) -> Vec<String> {
     let mut levels: Vec<String> = STANDARD.iter().map(|s| s.to_string()).collect();
     if can_disable {
@@ -104,7 +104,7 @@ fn standard_levels(can_disable: bool) -> Vec<String> {
     levels
 }
 
-/// Trie du plus faible au plus fort (les niveaux inconnus vont à la fin).
+/// Sorts from weakest to strongest (unknown levels go last).
 fn sorted(mut levels: Vec<String>) -> Vec<String> {
     levels.sort_by_key(|l| ORDER.iter().position(|o| o == l).unwrap_or(ORDER.len()));
     levels
@@ -118,6 +118,7 @@ mod tests {
     fn info(supported: bool, mandatory: bool, efforts: &[&str], default: Option<&str>) -> ModelInfo {
         ModelInfo {
             context_length: None,
+            pricing: None,
             reasoning: ReasoningSupport {
                 supported,
                 mandatory,
@@ -147,7 +148,7 @@ mod tests {
 
         let mandatory = EffortOptions::from_openrouter(Some(&info(true, true, &[], None)), "m");
         assert_eq!(mandatory.levels, Levels::Standard(vec!["low".into(), "medium".into(), "high".into()]));
-        assert!(mandatory.validate("xhigh").is_ok()); // non garanti, mais pas refusé
+        assert!(mandatory.validate("xhigh").is_ok()); // not guaranteed, but not refused
         assert!(mandatory.validate("turbo").is_err());
     }
 

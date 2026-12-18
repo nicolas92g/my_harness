@@ -1,5 +1,5 @@
-//! Codes ANSI : des séquences spéciales que le terminal interprète comme des
-//! changements de style au lieu de les afficher.
+//! ANSI codes: special sequences the terminal interprets as style changes
+//! instead of printing them.
 
 pub const RESET: &str = "\x1b[0m";
 pub const BOLD: &str = "\x1b[1m";
